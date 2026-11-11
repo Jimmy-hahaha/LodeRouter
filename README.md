@@ -46,7 +46,14 @@ mkdir build && cd build
 cmake .. && cmake --build .
 ```
 
-需要 CMake ≥ 3.20、C++20 编译器、OpenSSL、Threads、onnxruntime。裁判的纯 C++ 运行时在仓库内 `laya/cpp`（与 `laya/` 里的模型配套），构建时一并编译；也可用 `-DLAYA_DIR=` 指向外部的 laya 项目。
+或用 Meson：
+
+```bash
+meson setup build-meson
+meson compile -C build-meson
+```
+
+需要 CMake ≥ 3.20 或 Meson ≥ 1.1、C++20 编译器、OpenSSL、Threads、onnxruntime。裁判的纯 C++ 运行时在仓库内 `laya/cpp`（与 `laya/` 里的模型配套），构建时一并编译；也可用 `-DLAYA_DIR=`（Meson：`-Dlaya_dir=`）指向外部的 laya 项目。Meson 下还可用 `-Donnxruntime_root=` 指定 ONNX Runtime 前缀、`-Dlaya_model_dir=` 指定编译期默认模型目录。
 
 ### 2. 裁判模型（需要先准备）
 

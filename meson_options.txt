@@ -1,0 +1,20 @@
+option('linker',
+    type : 'combo',
+    choices : ['auto', 'mold', 'default'],
+    value : 'auto',
+    description : 'Linker backend: auto | mold | default')
+
+option('laya_dir',
+    type : 'string',
+    value : '',
+    description : 'Directory of the laya C++ project (contains laya.cpp, laya.h); defaults to laya/cpp')
+
+option('laya_model_dir',
+    type : 'string',
+    value : '',
+    description : 'laya ONNX model directory used as the build-time default for auto-detection')
+
+option('onnxruntime_root',
+    type : 'string',
+    value : '',
+    description : 'Prefix used when ONNX Runtime is not discoverable through pkg-config')

@@ -1,0 +1,14 @@
+option('build_cli',
+    type : 'boolean',
+    value : true,
+    description : 'Build the laya-cli tool')
+
+option('build_tests',
+    type : 'boolean',
+    value : true,
+    description : 'Build the laya C++ smoke tests')
+
+option('onnxruntime_root',
+    type : 'string',
+    value : '',
+    description : 'Prefix used when ONNX Runtime is not discoverable through pkg-config')
