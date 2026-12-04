@@ -201,14 +201,61 @@ def main(argv=None) -> int:
                 f"served_by={served}, status={status}"
             )
 
+        stream_status, stream_body = http_json(
+            router_base + "/v1/chat/completions",
+            {
+                "model": "auto",
+                "messages": [user_turn("用 Python 写一个 HTTP 服务，并跑一遍 pytest 单元测试")],
+                "stream": True,
+            },
+        )
+        stream_raw = stream_body.get("_raw", "") if isinstance(stream_body, dict) else ""
+        stream_ok = stream_status == 200 and "[hard]" in stream_raw and "[DONE]" in stream_raw
+        report["stream"] = {"status": stream_status, "ok": stream_ok}
+        if not stream_ok:
+            print(f"FAIL streaming: status={stream_status} body={stream_raw[:200]!r}", file=sys.stderr)
+
         counts = {level: backends[level].request_count() for level in LEVELS}
-        expected_counts = {}
+        expected_counts = {"hard": 1}
         for case in CASES:
             expected_counts[case["expected"]] = expected_counts.get(case["expected"], 0) + 1
         counts_ok = all(counts[level] == expected_counts.get(level, 0) for level in LEVELS)
         report["backend_requests"] = counts
         report["advertised_models"] = [m.get("id") for m in models.get("data", [])]
-        report["passed"] = counts_ok and all(c["ok"] for c in report["cases"])
+
+        model_ids = report["advertised_models"]
+        models_ok = all(mid in model_ids for mid in ("auto", "easy", "middle", "hard"))
+        stats_status, stats = http_json(router_base + "/stats?format=json", timeout=5.0)
+        stats_ok = (
+            stats_status == 200
+            and stats.get("requests", 0) >= len(CASES)
+            and isinstance(stats.get("reasons"), dict)
+        )
+        report["stats"] = {
+            "status": stats_status,
+            "requests": stats.get("requests"),
+            "routed": stats.get("routed"),
+            "reasons": stats.get("reasons"),
+        }
+        metrics_status, metrics = http_json(router_base + "/metrics", timeout=5.0)
+        metrics_text = metrics.get("_raw", "") if isinstance(metrics, dict) else ""
+        metrics_ok = metrics_status == 200 and "loderouter_requests_total" in metrics_text
+        report["metrics"] = {"status": metrics_status, "ok": metrics_ok}
+        if not models_ok:
+            print(f"FAIL /v1/models ids: {model_ids}", file=sys.stderr)
+        if not stats_ok:
+            print(f"FAIL /stats: {stats_status} {stats}", file=sys.stderr)
+        if not metrics_ok:
+            print(f"FAIL /metrics: {metrics_status}", file=sys.stderr)
+
+        report["passed"] = (
+            counts_ok
+            and all(c["ok"] for c in report["cases"])
+            and stream_ok
+            and models_ok
+            and stats_ok
+            and metrics_ok
+        )
         print(f"backend requests: {counts}")
         if not counts_ok:
             print(f"FAIL backend request counts: expected {expected_counts}", file=sys.stderr)

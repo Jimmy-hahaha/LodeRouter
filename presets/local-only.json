@@ -1,0 +1,41 @@
+{
+    "host": "127.0.0.1",
+    "port": 8080,
+    "judge_backend": "vela",
+    "judge_model_dir": "",
+    "judge_pool_size": 4,
+    "targets": {
+        "local": {
+            "base_url": "http://127.0.0.1:8088",
+            "model": "local-model",
+            "api_key": "",
+            "timeout_s": 300,
+            "ctx": 32768,
+            "tools": true,
+            "capability": 55,
+            "cost_in": 0,
+            "cost_out": 0,
+            "vision": false
+        }
+    },
+    "routes": {
+        "easy": [
+            "local"
+        ],
+        "middle": [
+            "local"
+        ],
+        "hard": [
+            "local"
+        ]
+    },
+    "pricing": {
+        "local-model": {
+            "in": 0,
+            "out": 0
+        }
+    },
+    "judge_vela_dir": "",
+    "vela_auto_download": true,
+    "strategy": "score"
+}

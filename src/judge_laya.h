@@ -1,24 +1,23 @@
 #pragma once
 
-#include <cstdlib>
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
-#include <filesystem>
 #include "laya.h"
 #include "config.h"
 #include "download.h"
+#include "judge_types.h"
 #include "log.h"
 
 // ───────── laya 裁判：用微调后的 ONNX 模型把输入判成 闲聊 / 数学 / 代码 ─────────
 namespace lode_judge_laya {
-
-// ───────── 引擎与互斥量：引擎串行推理，后台热加载与请求共用一把锁 ─────────
-inline std::unique_ptr<laya::Engine> engine;
-inline std::mutex engine_mutex;
 
 // ───────── 三分类问法：必须与 finetune/data 训练时的 instruction/levels 逐字一致 ─────────
 inline const std::vector<std::string>& levels() {
@@ -31,10 +30,41 @@ inline const std::vector<std::string>& levels() {
 }
 
 inline constexpr const char* instruction = "Which category does this request belong to?";
-
-// ───────── 目录探测：微调模型名固定，构建时路径 → 可执行文件旁 → 工作目录 ─────────
 inline constexpr const char* kModelDirName = "laya";
 
+// ───────── 引擎池：4 个实例轮询，每个只开 1 个 intra-op 线程 ─────────
+struct EnginePool {
+    std::mutex mutex;
+    std::vector<std::unique_ptr<laya::Engine>> engines;
+    std::atomic<std::size_t> next{0};
+    fs::path dir;
+};
+
+inline EnginePool pool;
+inline std::atomic<int> consecutive_failures{0};
+inline std::atomic<std::int64_t> circuit_open_until_ms{0};
+inline std::atomic<bool> download_in_progress{false};
+
+inline std::int64_t now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+inline bool circuit_open() {
+    return now_ms() < circuit_open_until_ms.load();
+}
+
+inline std::size_t engine_count() {
+    std::lock_guard<std::mutex> lock(pool.mutex);
+    return pool.engines.size();
+}
+
+inline bool judge_ready() {
+    return engine_count() > 0;
+}
+
+// ───────── 目录探测：微调模型名固定，构建时路径 → 可执行文件旁 → 工作目录 ─────────
 inline bool looks_like_model_dir(const fs::path& dir) {
     std::error_code ec;
     return fs::is_regular_file(dir / "model.onnx", ec) &&
@@ -80,15 +110,6 @@ inline fs::path downloaded_model_dir() {
     return cfg::getUserCacheDir("LodeRouter") / "laya-onnx-multilingual";
 }
 
-inline bool auto_download_allowed() {
-    const char* env = std::getenv("LODE_JUDGE_AUTO_DOWNLOAD");
-    if (env && *env) {
-        std::string v = env;
-        if (v == "0" || v == "off" || v == "false" || v == "no") return false;
-    }
-    return judge_auto_download;
-}
-
 inline bool download_laya_model() {
     log_warn("laya judge: auto download fetches the BASE laya model (difficulty levels), "
              "not the fine-tuned chitchat/math/code model; prefer judge_model_dir");
@@ -123,9 +144,8 @@ inline bool download_laya_model() {
     return looks_like_model_dir(dir);
 }
 
-// ───────── 模型解析：显式配置优先，其次自动探测与已下载的缓存 ─────────
-inline fs::path resolve_model_dir() {
-    std::string explicit_dir = judge_model_dir;
+inline fs::path resolve_model_dir(const Config& c) {
+    std::string explicit_dir = c.judge_model_dir;
     if (const char* env = std::getenv("LODE_JUDGE_MODEL_DIR"); env && *env) {
         explicit_dir = env;
     }
@@ -146,79 +166,161 @@ inline fs::path resolve_model_dir() {
     return {};
 }
 
-// ───────── 启动初始化：后台下载并在就绪后热加载，缺模型时才请求下载 ─────────
-inline void start_background_download() {
-    std::thread([]() {
+inline bool load_pool(const fs::path& dir, int size) {
+    size = std::clamp(size, 1, 8);
+    laya::EngineOptions options;
+    options.intra_op_threads = 1;
+    options.inter_op_threads = 1;
+    options.enable_all_optimizations = true;
+
+    std::vector<std::unique_ptr<laya::Engine>> engines;
+    engines.reserve(static_cast<std::size_t>(size));
+    for (int i = 0; i < size; ++i) {
+        try {
+            engines.push_back(std::make_unique<laya::Engine>(dir.string(), options));
+        } catch (const std::exception& e) {
+            log_error("laya judge: engine " + std::to_string(i + 1) + "/" +
+                      std::to_string(size) + " init failed: " + std::string(e.what()));
+            return false;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        pool.engines = std::move(engines);
+        pool.dir = dir;
+    }
+    consecutive_failures.store(0);
+    circuit_open_until_ms.store(0);
+    log_info("laya judge loaded " + std::to_string(size) + " engine(s) from " + dir.string());
+    return true;
+}
+
+inline void start_background_download(std::size_t pool_size) {
+    if (download_in_progress.exchange(true)) return;
+    std::thread([pool_size]() {
         if (!download_laya_model()) {
             log_error("laya judge: automatic download failed; see README for manual download, "
-                      "or set judge_model_dir (judgement keeps falling back to easy)");
+                      "or set judge_model_dir (judgement keeps falling back to rules)");
+            download_in_progress.store(false);
             return;
         }
         fs::path dir = downloaded_model_dir();
-        try {
-            auto eng = std::make_unique<laya::Engine>(dir.string());
-            {
-                std::lock_guard<std::mutex> lock(engine_mutex);
-                engine = std::move(eng);
-            }
-            log_info("laya judge loaded from " + dir.string() + " (downloaded in background)");
-        } catch (const std::exception& e) {
-            log_error("laya judge: engine init failed after download: " + std::string(e.what()));
-        }
+        load_pool(dir, static_cast<int>(pool_size));
+        download_in_progress.store(false);
     }).detach();
 }
 
 inline bool init_laya_judge() {
-    fs::path dir = resolve_model_dir();
+    const Config c = config_snapshot();
+    fs::path dir = resolve_model_dir(c);
     if (dir.empty()) {
-        if (!auto_download_allowed()) {
+        if (!c.judge_auto_download) {
             log_error("laya judge: model dir not found; set judge_model_dir in config or "
                       "LODE_JUDGE_MODEL_DIR (auto download is disabled)");
             return false;
         }
         log_info(std::string("laya judge: model not found locally, downloading ") + kHfRepo +
                  " in the background (about 873 MB, one time only)");
-        start_background_download();
+        start_background_download(static_cast<std::size_t>(c.judge_pool_size));
         return false;
     }
 
-    try {
-        engine = std::make_unique<laya::Engine>(dir.string());
-    } catch (const std::exception& e) {
-        log_error("laya judge: engine init failed: " + std::string(e.what()));
-        engine.reset();
-        return false;
-    }
-    log_info("laya judge loaded from " + dir.string());
-    return true;
+    return load_pool(dir, c.judge_pool_size);
 }
 
-// ───────── 判定入口：调 score 头取类别，失败一律回退闲聊（easy） ─────────
-inline Level ask_judge_laya(const std::string& input) {
-    std::lock_guard<std::mutex> lock(engine_mutex);
-    if (!engine) {
-        static std::atomic<bool> warned{false};
-        if (!warned.exchange(true)) {
-            log_warn("laya judge: engine not ready yet (fine-tuned model missing?) - "
-                     "falling back to 闲聊 (easy) until it is");
-        }
-        return Level::Easy;
+// ───────── 判定入口：池化推理 + 置信度门控 + 连续失败熔断 ─────────
+inline JudgeOutcome ask_judge_laya(const std::string& input,
+                                   const std::string& primitive,
+                                   double confidence_threshold,
+                                   int timeout_ms) {
+    if (circuit_open()) {
+        return {Level::Easy, JudgeReason::JudgeFailed, 0.0f,
+                "judge circuit open after repeated failures"};
     }
+
+    laya::Engine* engine = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        if (pool.engines.empty()) {
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true)) {
+                log_warn("laya judge: engine not ready yet (fine-tuned model missing?) - "
+                         "using rules until it is");
+            }
+            return {Level::Easy, JudgeReason::JudgeFailed, 0.0f, "engine not loaded"};
+        }
+        const std::size_t index = pool.next.fetch_add(1) % pool.engines.size();
+        engine = pool.engines[index].get();
+    }
+
+    const auto started = std::chrono::steady_clock::now();
     try {
-        auto ans = engine->score(input, instruction, levels());
         Level lv = Level::Easy;
-        switch (ans.index) {
-            case 1: lv = Level::Middle; break;   // math
-            case 2: lv = Level::Hard;   break;   // code
-            default: lv = Level::Easy;  break;   // chitchat
+        float confidence = 0.0f;
+        std::string label;
+        std::string used = primitive;
+
+        bool choice_ok = false;
+        if (primitive == "choice") {
+            try {
+                auto ans = engine->choice(input, instruction, levels());
+                lv = static_cast<Level>(std::clamp(ans.index, 0, 2));
+                confidence = ans.confidence;
+                label = ans.label;
+                choice_ok = true;
+            } catch (const std::exception& e) {
+                log_warn("laya judge: choice primitive failed, trying score: " + std::string(e.what()));
+            }
         }
-        log_info(std::string(level_label(lv)) + " [" + ans.label + "] (" +
-                 std::to_string(ans.confidence) + ") -> " + level_name(lv));
-        return lv;
+        if (!choice_ok) {
+            auto ans = engine->score(input, instruction, levels());
+            lv = static_cast<Level>(std::clamp(ans.index, 0, 2));
+            confidence = ans.confidence;
+            label = ans.label;
+            used = "score";
+        }
+
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - started)
+                                 .count();
+        if (elapsed > timeout_ms) {
+            log_error("laya judge timeout after " + std::to_string(elapsed) + "ms (limit " +
+                      std::to_string(timeout_ms) + "ms)");
+            return {lv, JudgeReason::JudgeTimeout, confidence,
+                    "judge took " + std::to_string(elapsed) + "ms", default_complexity(lv)};
+        }
+
+        consecutive_failures.store(0);
+        circuit_open_until_ms.store(0);
+
+        JudgeReason reason = JudgeReason::Ok;
+        std::string detail = used + " " + label;
+        if (confidence < confidence_threshold) {
+            const Level escalated = escalate(lv);
+            if (escalated != lv) {
+                detail += " -> escalated from " + std::string(level_name(lv));
+                lv = escalated;
+            }
+            reason = JudgeReason::LowConfidence;
+        }
+
+        log_info(std::string(level_label(lv)) + " [" + label + "] (" +
+                 std::to_string(confidence) + ") -> " + level_name(lv) +
+                 " reason=" + judge_reason_name(reason) + " (" + detail + ")");
+        return {lv, reason, confidence, detail, default_complexity(lv)};
     } catch (const std::exception& e) {
-        log_error("laya judge: " + std::string(e.what()));
+        const int failures = consecutive_failures.fetch_add(1) + 1;
+        if (failures >= 3) {
+            circuit_open_until_ms.store(now_ms() + 30'000);
+            log_error("laya judge: " + std::to_string(failures) +
+                      " consecutive failures; switching to rules for 30s (" + e.what() + ")");
+        } else {
+            log_error("laya judge: " + std::string(e.what()) +
+                      " (" + std::to_string(failures) + "/3 before circuit opens)");
+        }
+        return {Level::Easy, JudgeReason::JudgeFailed, 0.0f, e.what()};
     }
-    return Level::Easy;
 }
 
-}
+}  // namespace lode_judge_laya

@@ -1,19 +1,53 @@
 {
     "host": "127.0.0.1",
     "port": 8080,
-    "backend_url": "",
-    "judge_backend": "laya",
+    "judge_backend": "vela",
     "judge_url": "",
+    "judge_api_key": "",
     "judge_model_dir": "",
     "judge_auto_download": false,
-    "api_key": "",
-    "judge_api_key": "",
-    "model_easy": "",
-    "model_middle": "",
-    "model_hard": "",
-    "backends": {
-        "easy":   { "url": "", "model": "", "api_key": "" },
-        "middle": { "url": "", "model": "", "api_key": "" },
-        "hard":   { "url": "", "model": "", "api_key": "" }
-    }
+    "judge_pool_size": 4,
+    "judge_primitive": "choice",
+    "judge_confidence_threshold": 0.55,
+    "judge_timeout_ms": 2000,
+    "sticky_routing": true,
+    "no_judge": false,
+    "shadow_mode": false,
+    "shadow_target": "",
+    "session_escalation_limit": 0,
+    "targets": {
+        "local": {
+            "base_url": "http://127.0.0.1:8088",
+            "model": "local-model",
+            "api_key": "",
+            "timeout_s": 300,
+            "connect_timeout_s": 5,
+            "first_byte_timeout_s": 60,
+            "ctx": 32768,
+            "tools": true,
+            "capability": 55,
+            "cost_in": 0,
+            "cost_out": 0,
+            "vision": false
+        }
+    },
+    "routes": {
+        "easy": [
+            "local"
+        ],
+        "middle": [
+            "local"
+        ],
+        "hard": [
+            "local"
+        ]
+    },
+    "pricing": {
+        "local-model": {
+            "in": 0,
+            "out": 0
+        }
+    },
+    "judge_vela_dir": "",
+    "vela_auto_download": true
 }

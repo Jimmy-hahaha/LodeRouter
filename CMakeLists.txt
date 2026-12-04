@@ -24,6 +24,12 @@ set(LODEROUTER_LINKER "auto" CACHE STRING
 set_property(CACHE LODEROUTER_LINKER PROPERTY STRINGS auto mold default)
 
 option(LODEROUTER_USE_PCH "Enable precompiled headers" ON)
+option(LODEROUTER_STATIC "Link a mostly static binary (where the toolchain supports it)" OFF)
+
+if(LODEROUTER_STATIC)
+    set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -static-libstdc++ -static-libgcc")
+    message(STATUS "Static:  libstdc++/libgcc are linked statically")
+endif()
 
 # ───────── Linker selection (mold with graceful fallback) ─────────
 set(_loderouter_use_mold FALSE)
@@ -73,10 +79,6 @@ add_executable(LodeRouter
     src/main.cpp
 )
 
-add_executable(config_tool
-    src/config_tool.cpp
-)
-
 # ───────── Precompiled headers (opt-in) ─────────
 if(LODEROUTER_USE_PCH)
     target_precompile_headers(LodeRouter
@@ -100,7 +102,7 @@ find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED)
 find_package(fmt CONFIG QUIET)
 
-foreach(_target LodeRouter config_tool)
+foreach(_target LodeRouter)
     target_include_directories(${_target}
         PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -142,7 +144,38 @@ set(LAYA_MODEL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/laya" CACHE PATH
     "laya ONNX model directory used as the build-time default for auto-detection")
 get_filename_component(LAYA_MODEL_DIR "${LAYA_MODEL_DIR}" ABSOLUTE)
 
-target_link_libraries(LodeRouter PRIVATE laya)
+# ───────── Vela judge backend (ONNX Runtime encoder) ─────────
+# Imported targets are directory-scoped, so the package is also looked up here
+# (laya's subdirectory creates its own target internally). A manual probe keeps
+# builds working when only headers/libraries are installed (no CMake config).
+find_package(onnxruntime CONFIG QUIET)
+
+if(NOT TARGET onnxruntime::onnxruntime)
+    find_path(LODEROUTER_ORT_INCLUDE_DIR
+        NAMES onnxruntime_cxx_api.h
+        HINTS /usr/local/include/onnxruntime /usr/include/onnxruntime /opt/homebrew/include/onnxruntime
+    )
+    find_library(LODEROUTER_ORT_LIBRARY
+        NAMES onnxruntime
+        HINTS /usr/local/lib /usr/lib /opt/homebrew/lib
+    )
+    if(LODEROUTER_ORT_INCLUDE_DIR AND LODEROUTER_ORT_LIBRARY)
+        add_library(loderouter_onnxruntime UNKNOWN IMPORTED)
+        set_target_properties(loderouter_onnxruntime PROPERTIES
+            IMPORTED_LOCATION "${LODEROUTER_ORT_LIBRARY}"
+            INTERFACE_INCLUDE_DIRECTORIES "${LODEROUTER_ORT_INCLUDE_DIR}"
+        )
+        set(_loderouter_ort_target loderouter_onnxruntime)
+    else()
+        message(FATAL_ERROR
+            "ONNX Runtime was not found for the Vela judge. Install the onnxruntime "
+            "development package or configure with -Donnxruntime_DIR=<prefix>/lib/cmake/onnxruntime.")
+    endif()
+else()
+    set(_loderouter_ort_target onnxruntime::onnxruntime)
+endif()
+
+target_link_libraries(LodeRouter PRIVATE laya ${_loderouter_ort_target})
 target_compile_definitions(LodeRouter PRIVATE
     LODEROUTER_LAYA_MODEL_DIR="${LAYA_MODEL_DIR}"
 )

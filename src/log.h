@@ -8,7 +8,7 @@
 #include "../include/spdlog/sinks/stdout_color_sinks.h"
 
 // ───────── 日志：同时写 router.log 与终端，LODE_LOG_CONSOLE=0 可只写文件 ─────────
-void init_logger() {
+inline void init_logger(spdlog::level::level_enum level = spdlog::level::info) {
     std::vector<spdlog::sink_ptr> sinks;
     sinks.push_back(std::make_shared<spdlog::sinks::basic_file_sink_mt>("router.log"));
 
@@ -21,6 +21,7 @@ void init_logger() {
 
     auto logger = std::make_shared<spdlog::logger>("router", sinks.begin(), sinks.end());
     logger->set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%^%l%$] %v");
+    logger->set_level(level);
     logger->flush_on(spdlog::level::warn);
     spdlog::register_logger(logger);
 }

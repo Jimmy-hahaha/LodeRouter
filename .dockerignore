@@ -1,0 +1,9 @@
+.git
+build
+build-*
+build-laya
+.cache
+.reasonix
+__pycache__
+*.log
+my_scripts

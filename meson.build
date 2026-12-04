@@ -118,12 +118,6 @@ include_dirs = include_directories('include')
 executable('LodeRouter',
     'src/main.cpp',
     include_directories : include_dirs,
-    dependencies : common_deps + laya_dep,
+    dependencies : common_deps + laya_dep + onnxruntime_dep,
     cpp_args : '-DLODEROUTER_LAYA_MODEL_DIR="' + model_dir + '"',
-)
-
-executable('config_tool',
-    'src/config_tool.cpp',
-    include_directories : include_dirs,
-    dependencies : common_deps,
 )

@@ -26,17 +26,24 @@
 ```bash
 mkdir build && cd build
 cmake .. && cmake --build .
-./config_tool    # 问答式生成配置
-./LodeRouter     # 默认监听 127.0.0.1:8080
+./LodeRouter config   # 问答式生成配置
+./LodeRouter check    # 体检配置 / 裁判 / 后端
+./LodeRouter          # 等价于 serve，默认监听 127.0.0.1:8080
 ```
 
 依赖 CMake ≥ 3.20、支持 C++20 的编译器、OpenSSL、Threads、onnxruntime；可选 `fmt`（存在时自动启用）与 `mold` 链接器（自动探测，也可用 `-DLODEROUTER_LINKER=` 指定）。裁判的纯 C++ 运行时在仓库内 `laya/cpp`（与 `laya/` 里的模型配套），构建时会一并编译；也可用 `-DLAYA_DIR=` 指定外部 laya 项目。
 
 ## 裁判模型
 
-不需要任何 API Key。裁判必须先按本任务的“闲聊 / 数学 / 代码”三分类微调一次；训练好的 **int8** 模型随仓库提交在 `laya/`（约 925 MB，单文件）。
+默认裁判是 **Vela 3.1 pico 150M**（`vllm-sr/vela3.1-pico-150m`，Apache-2.0）：int8 ONNX encoder + 从 `model.safetensors` 读取的小型 decision head，纯 C++ 推理。它输出 0–100 的连续复杂度，不再只给三个标签。
 
-### 微调并导出（默认做法）
+本地没有模型时会从 ModelScope 下载到 `~/.cache/LodeRouter/vela3.1-pico-150m`（约 800 MB，一次性）；也可以设 `judge_vela_dir` / `LODE_VELA_DIR`。目录需要 `onnx/encoder_q8_xdown.onnx`、`tokenizer.json`、`config.json`、`model.safetensors`。
+
+### 继续使用 laya（可选）
+
+旧的 laya 三分类模型仍然支持：`"judge_backend": "laya"`，模型通过 Git LFS 放在 `laya/`（克隆后 `git lfs install && git lfs pull`）。laya 只给离散档位，会映射成 20 / 55 / 88 的复杂度中心值，再走同一套成本-质量选路。
+
+### 微调并导出 laya（可选）
 
 `finetune/` 里有可复现的数据与命令：下载 `convaiinnovations/laya-multilingual` 基础权重，在本机 CPU 上用 1350 条三分类样本微调，再导出 ONNX：
 
@@ -73,62 +80,115 @@ curl -L -C - -o model.onnx "$BASE/model_int8.onnx"   # 873 MB，-C - 断了可�
 edgejev build --backend laya --model <HF id 或本地路径> --out ./my-laya-onnx
 ```
 
-## 配置项
+## 配置
 
-用 `config_tool` 问答式生成，或手写 `~/.config/LodeRouter/config.json`（macOS `~/Library/Application Support/LodeRouter`、Windows `%APPDATA%\LodeRouter`）。全部可用字段：
+用 `LodeRouter config` 问答式生成，或手写 `~/.config/LodeRouter/config.json`（macOS `~/Library/Application Support/LodeRouter`、Windows `%APPDATA%\LodeRouter`）。`config --show` 只打印，`config --preset local-only|china-cloud|anthropic-mix` 应用预设；`presets/` 里也有完整文件。全部字段：
 
 ```json
 {
   "host": "127.0.0.1",
   "port": 8080,
-  "backend_url": "",
-  "judge_backend": "laya",
+  "judge_backend": "vela",
   "judge_url": "",
-  "judge_model_dir": "",
-  "judge_auto_download": true,
-  "api_key": "",
   "judge_api_key": "",
-  "model_easy": "",
-  "model_middle": "",
-  "model_hard": "",
-  "backends": {
-    "easy":   { "url": "", "model": "", "api_key": "" },
-    "middle": { "url": "", "model": "", "api_key": "" },
-    "hard":   { "url": "", "model": "", "api_key": "" }
+  "judge_model_dir": "",
+  "judge_vela_dir": "",
+  "vela_auto_download": true,
+  "strategy": "score",
+  "judge_auto_download": false,
+  "judge_pool_size": 4,
+  "judge_primitive": "choice",
+  "judge_confidence_threshold": 0.55,
+  "judge_timeout_ms": 2000,
+  "sticky_routing": true,
+  "no_judge": false,
+  "shadow_mode": false,
+  "shadow_target": "",
+  "session_escalation_limit": 0,
+  "targets": {
+    "local":  { "base_url": "http://127.0.0.1:8088", "model": "<小模型名>", "capability": 45, "cost_in": 0, "cost_out": 0 },
+    "cloud":  { "base_url": "https://api.example.com", "model": "<大模型名>", "api_key": "sk-...", "capability": 92, "cost_in": 0.28, "cost_out": 1.10, "vision": true }
+  },
+  "routes": {
+    "easy":   ["local"],
+    "middle": ["local", "cloud"],
+    "hard":   ["cloud"]
+  },
+  "pricing": {
+    "<大模型名>": { "in": 3.0, "out": 15.0 }
   }
 }
 ```
 
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
-| `host` | `127.0.0.1` | 监听地址。留空不会退回默认值，请显式填写 |
-| `port` | `8080` | 监听端口，必须是数字（非法值退回 8080）。不能与任何后端 / 裁判地址的端口重合，否则启动即报错退出 |
-| `backend_url` | 空 | 后端模型服务地址（如 `http://127.0.0.1:8088`），三个挡位的默认地址。写成 `0.0.0.0` / `[::]` 会自动改成回环地址并打日志 |
-| `api_key` | 空 | 后端模型服务的默认 API Key |
-| `model_easy` / `model_middle` / `model_hard` | 空 | 三个挡位的默认模型名 |
-| `judge_backend` | `laya` | `laya`（本地 ONNX 模型）或 `http`（`judge_url` 的 OpenAI 兼容接口） |
-| `judge_url` | 空 | `judge_backend` 为 `http` 时的裁判服务地址 |
-| `judge_api_key` | 空 | 裁判服务的 API Key（仅 `http` 后端使用） |
-| `judge_model_dir` | 空 | laya 模型目录（需含 `model.onnx` 与 `tokenizer.json`）。留空时按「构建时记录的路径 → 可执行文件所在目录 → 当前工作目录 → 下载缓存」探测；显式配置但无效会直接报错，不回退 |
+| `host` / `port` | `127.0.0.1` / `8080` | 监听地址与端口。端口不能与任何后端 / 裁判地址重合，否则启动即报错 |
+| `judge_backend` | `vela` | `vela`（连续复杂度）、`laya`（三分类）或 `http`（`judge_url` 的 OpenAI 兼容接口） |
+| `judge_url` / `judge_api_key` | 空 | `judge_backend` 为 `http` 时的裁判地址与 Key |
+| `judge_model_dir` | 空 | laya 模型目录（需含 `model.onnx` 与 `tokenizer.json`） |
+| `judge_vela_dir` | 空 | Vela 模型目录；留空时按 `LODE_VELA_DIR` → 可执行文件旁 → 工作目录 → 缓存目录探测 |
+| `vela_auto_download` | `true` | Vela 模型缺失时是否自动从 ModelScope 下载 |
+| `strategy` | `auto` | `auto`（有 capability 就连续评分） / `tier`（只用 routes） / `score`（强制成本-质量选路） |
+| `quality_margin` | `0` | 能力要求 = 复杂度 + 该余量 |
+| `estimated_prompt_tokens` / `estimated_completion_tokens` | `1200` / `400` | 选路时估算成本用的 token 数 |
 | `judge_auto_download` | `false` | 本地没有微调模型时是否自动下载**原版** laya（只分难度，不分工况；仅用于调试） |
-| `sticky_routing` | `true` | 会话粘性开关。`true`：同一会话只升不降，模型不来回换，后端前缀缓存能连续命中；`false`：恢复原逻辑，每轮都按概要重新判档 |
-| `backends.<level>` | 空 | 按挡位指定 `url` / `model` / `api_key`，省掉的字段继承上面的默认值 |
+| `judge_pool_size` | `4` | 裁判引擎池大小（1–8），每个实例只开 1 个 intra-op 线程 |
+| `judge_primitive` | `choice` | `choice`（argmax + 置信度）或 `score`（期望档位） |
+| `judge_confidence_threshold` | `0.55` | 置信度低于该值时升一档 |
+| `judge_timeout_ms` | `2000` | 单次判定预算；超时按失败处理并走关键词兜底 |
+| `sticky_routing` | `true` | 同一会话只升不降，减少模型来回切换 |
+| `no_judge` | `false` | 关闭判档，全部按 `easy` 透传（排障用） |
+| `shadow_mode` | `false` | 只判档并记录，实际仍走 `shadow_target`；`/stats` 会同时给出 `routed` 与 `would_route` |
+| `shadow_target` | 空 | 影子模式实际转发的 target；留空时取 easy 档 target |
+| `session_escalation_limit` | `0` | 单会话最多升档次数，`0` 表示不限 |
+| `targets.<id>` | — | 一个上游：`base_url`、`model`、`api_key`、`timeout_s`、`ctx`、`tools`、`vision`、`capability`、`cost_in`、`cost_out`、`reasoning` |
+| `routes.<level>` | — | 显式档位对应的 target 列表；连续评分模式会忽略档位硬映射 |
+| `pricing.<model>` | — | 每百万 token 的输入 / 输出美元价，用于 `/stats` 成本与节省 |
 
 ### 三档指向不同服务
 
-`backends.<level>` 里省略的字段继承 `backend_url` / `model_<level>` / `api_key`；同一挡位的模型名以 `backends.<level>.model` 为准（非空时覆盖 `model_<level>`）。
-
 ```json
 {
-  "backends": {
-    "easy":   { "url": "http://127.0.0.1:8088", "model": "<小模型名>",   "api_key": "" },
-    "middle": { "url": "http://127.0.0.1:8088", "model": "<中等模型名>", "api_key": "" },
-    "hard":   { "url": "https://<云端地址>",     "model": "<大模型名>",   "api_key": "<key>" }
+  "targets": {
+    "local":  { "base_url": "http://127.0.0.1:8088", "model": "<小模型名>",   "ctx": 32768,  "tools": true },
+    "cloud":  { "base_url": "https://<云端地址>",     "model": "<大模型名>",   "api_key": "<key>", "timeout_s": 300 }
+  },
+  "routes": {
+    "easy":   ["local"],
+    "middle": ["local", "cloud"],
+    "hard":   ["cloud"]
   }
 }
 ```
 
-上例里 `easy` / `middle` 走本地 llama.cpp（不需要 key），`hard` 走云端 API（`url` 写 `https://` 即走 HTTPS）。
+同一个 target 可以被多个档位复用；一档写多个 target 时按顺序尝试，前一个连接失败 / 返回 5xx 才换下一个。`timeout_s` 跟 target 走：本地可以 120s，云端 300s，互不影响。
+
+### 按复杂度自动切换思考强度
+
+每个 target 可以配一份 `reasoning` 映射，把 `model: "auto"` 判定出的档位写成上游请求体里的字段：
+
+```json
+"targets": {
+  "deepseek": {
+    "base_url": "https://api.deepseek.com",
+    "model": "deepseek-reasoner",
+    "reasoning": { "field": "reasoning_effort", "easy": "low", "middle": "medium", "hard": "high" }
+  },
+  "claude": {
+    "base_url": "https://api.anthropic.com/v1",
+    "model": "claude-sonnet-4-5",
+    "reasoning": { "field": "thinking.budget_tokens", "easy": 1024, "middle": 4096, "hard": 16384 }
+  }
+}
+```
+
+`field` 默认 `reasoning_effort`，支持 `a.b` 形式的点号路径，值可以是任意 JSON。三条规则：
+
+- 只对 `model: "auto"` 的请求生效；显式 `easy` / `middle` / `hard` 或透传模型名时保持原样
+- 客户端请求里已经带了该字段就不覆盖，只补缺省
+- 某档没配值就不注入；target 不配 `reasoning` 则完全不改请求体
+
+旧格式（`backend_url` + `model_easy/middle/hard` + `backends.*`）仍然可用，启动时会自动转换成 `targets/routes` 并打印弃用提示。
 
 ## 运行与使用
 
@@ -183,7 +243,7 @@ edgejev build --backend laya --model <HF id 或本地路径> --out ./my-laya-onn
 ├── docs/{en,zh-CN}/README.md       # 完整文档
 ├── include/{cpp-httplib,json,spdlog}
 ├── laya/                           # 微调后的 ONNX 模型 + laya/cpp 纯 C++ 运行时
-└── src/                            # compress config config_tool download judge judge_laya log main router
+└── src/                            # compress config cli commands download judge judge_laya judge_types log main router rules stats upstream
 ```
 
 ## 开源协议

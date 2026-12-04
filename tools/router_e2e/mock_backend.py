@@ -122,6 +122,9 @@ class _Handler(BaseHTTPRequestHandler):
             "content_type": self.headers.get("Content-Type"),
             "messages_count": len(messages),
             "last_user_content": last_user,
+            # Reasoning fields the router may inject (see targets.*.reasoning).
+            "reasoning_effort": request.get("reasoning_effort"),
+            "thinking": request.get("thinking"),
         }
         with serve.lock:
             serve.requests.append(record)
@@ -146,7 +149,56 @@ class _Handler(BaseHTTPRequestHandler):
             ],
             "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
         }
+
+        if request.get("stream"):
+            self._send_stream(serve.level, model, content, payload["usage"])
+            return
+
         self._send_json(200, payload)
+
+    def _send_stream(self, level, model, content, usage):
+        """Emit a minimal OpenAI-style SSE stream (used by the streaming e2e case)."""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
+        def emit(event):
+            try:
+                self.wfile.write(b"data: " + json.dumps(event, ensure_ascii=False).encode("utf-8") + b"\n\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                raise
+
+        try:
+            for piece in (content[:24], content[24:]):
+                emit(
+                    {
+                        "id": f"chatcmpl-mock-{level}",
+                        "object": "chat.completion.chunk",
+                        "created": int(time.time()),
+                        "model": model,
+                        "mock_backend": level,
+                        "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}],
+                    }
+                )
+                time.sleep(0.02)
+            emit(
+                {
+                    "id": f"chatcmpl-mock-{level}",
+                    "object": "chat.completion.chunk",
+                    "created": int(time.time()),
+                    "model": model,
+                    "mock_backend": level,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    "usage": usage,
+                }
+            )
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
 
 class MockBackend:

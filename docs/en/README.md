@@ -26,17 +26,24 @@ Judges each request's category locally with a fine-tuned Laya model (chitchat / 
 ```bash
 mkdir build && cd build
 cmake .. && cmake --build .
-./config_tool    # generate the config interactively
-./LodeRouter     # listens on 127.0.0.1:8080 by default
+./LodeRouter config   # generate the config interactively
+./LodeRouter check    # check config / judge / backends
+./LodeRouter          # same as serve; listens on 127.0.0.1:8080
 ```
 
 Requires CMake ≥ 3.20, a C++20 compiler, OpenSSL, Threads and onnxruntime; optional `fmt` (enabled when present) and the `mold` linker (auto-detected, or `-DLODEROUTER_LINKER=`). The judge's pure C++ runtime lives in-tree at `laya/cpp` (next to the exported model in `laya/`) and is built with the router; override with `-DLAYA_DIR=` to use an external laya project.
 
 ## The judge model
 
-No API key is needed. The judge must first be fine-tuned for this task's three classes (chitchat / math / code); the repository does not ship ONNX weights.
+The default judge is **Vela 3.1 pico 150M** (`vllm-sr/vela3.1-pico-150m`, Apache-2.0): an int8 ONNX encoder plus a small decision head read from `model.safetensors`, running entirely in C++. It returns a continuous 0–100 complexity score instead of three labels.
 
-### Fine-tune and export (default)
+When the model is missing it is downloaded from ModelScope to `~/.cache/LodeRouter/vela3.1-pico-150m` (about 800 MB, one time); set `judge_vela_dir` / `LODE_VELA_DIR` to use another directory. It needs `onnx/encoder_q8_xdown.onnx`, `tokenizer.json`, `config.json`, and `model.safetensors`.
+
+### Using laya instead (optional)
+
+The older laya three-class model is still supported with `"judge_backend": "laya"`; it ships in `laya/` through Git LFS (`git lfs install && git lfs pull`). laya only returns discrete levels, mapped to complexity centres 20 / 55 / 88 before the same cost-quality selection.
+
+### Fine-tune and export laya (optional)
 
 `finetune/` holds the reproducible data and commands: download the `convaiinnovations/laya-multilingual` base weights, fine-tune on 1,350 three-class samples on CPU, then export ONNX:
 
@@ -75,60 +82,115 @@ edgejev build --backend laya --model <HF id or local path> --out ./my-laya-onnx
 
 ## Configuration
 
-Generate it with `config_tool`, or write `~/.config/LodeRouter/config.json` by hand (macOS `~/Library/Application Support/LodeRouter`, Windows `%APPDATA%\LodeRouter`). All available fields:
+Generate it with `LodeRouter config`, or write `~/.config/LodeRouter/config.json` by hand (macOS `~/Library/Application Support/LodeRouter`, Windows `%APPDATA%\LodeRouter`). `config --show` prints it; `config --preset local-only|china-cloud|anthropic-mix` applies a preset; complete files live in `presets/`. All fields:
 
 ```json
 {
   "host": "127.0.0.1",
   "port": 8080,
-  "backend_url": "",
-  "judge_backend": "laya",
+  "judge_backend": "vela",
   "judge_url": "",
-  "judge_model_dir": "",
-  "judge_auto_download": false,
-  "api_key": "",
   "judge_api_key": "",
-  "model_easy": "",
-  "model_middle": "",
-  "model_hard": "",
-  "backends": {
-    "easy":   { "url": "", "model": "", "api_key": "" },
-    "middle": { "url": "", "model": "", "api_key": "" },
-    "hard":   { "url": "", "model": "", "api_key": "" }
+  "judge_model_dir": "",
+  "judge_vela_dir": "",
+  "vela_auto_download": true,
+  "strategy": "score",
+  "judge_auto_download": false,
+  "judge_pool_size": 4,
+  "judge_primitive": "choice",
+  "judge_confidence_threshold": 0.55,
+  "judge_timeout_ms": 2000,
+  "sticky_routing": true,
+  "no_judge": false,
+  "shadow_mode": false,
+  "shadow_target": "",
+  "session_escalation_limit": 0,
+  "targets": {
+    "local":  { "base_url": "http://127.0.0.1:8088", "model": "<small model>", "capability": 45, "cost_in": 0, "cost_out": 0 },
+    "cloud":  { "base_url": "https://api.example.com", "model": "<large model>", "api_key": "sk-...", "capability": 92, "cost_in": 0.28, "cost_out": 1.10, "vision": true }
+  },
+  "routes": {
+    "easy":   ["local"],
+    "middle": ["local", "cloud"],
+    "hard":   ["cloud"]
+  },
+  "pricing": {
+    "<large model>": { "in": 3.0, "out": 15.0 }
   }
 }
 ```
 
-| Field | Default | Description |
+| Field | Default | Meaning |
 | --- | --- | --- |
-| `host` | `127.0.0.1` | Listen address. An empty value does not fall back, so write it explicitly |
-| `port` | `8080` | Listen port, must be a number (invalid values fall back to 8080). It must not collide with any backend / judge port, otherwise startup fails |
-| `backend_url` | empty | Backend model service address (e.g. `http://127.0.0.1:8088`), the default address for all three levels. A `0.0.0.0` / `[::]` listen address is rewritten to loopback with a log notice |
-| `api_key` | empty | Default API key for the backend services |
-| `model_easy` / `model_middle` / `model_hard` | empty | Default model names for the three levels |
-| `judge_backend` | `laya` | `laya` (local ONNX model) or `http` (the OpenAI-compatible service at `judge_url`) |
-| `judge_url` | empty | Judge service address when `judge_backend` is `http` |
-| `judge_api_key` | empty | API key for the judge service (only used by the `http` backend) |
-| `judge_model_dir` | empty | laya model directory (needs `model.onnx` + `tokenizer.json`). When empty, candidates are probed in order: the path recorded at build time (`laya/` in the repository) → the executable's directory → the current working directory (including `.cache/laya-ft/laya`); an explicitly configured but invalid directory is an error, with no fallback |
-| `judge_auto_download` | `false` | Whether to auto-download the **original** laya model when the fine-tuned one is missing (difficulty levels only; debugging only) |
-| `sticky_routing` | `true` | Session stickiness switch. `true`: a conversation only moves up, so the model never bounces back and forth and the backend's prefix cache keeps hitting; `false`: the original behaviour — re-judge every turn from the summary |
-| `backends.<level>` | empty | Per-level `url` / `model` / `api_key`; omitted fields inherit the defaults above |
+| `host` / `port` | `127.0.0.1` / `8080` | Listen address and port. The port must not collide with any backend or judge address |
+| `judge_backend` | `vela` | `vela` (continuous complexity), `laya` (three classes), or `http` (an OpenAI-compatible `judge_url`) |
+| `judge_url` / `judge_api_key` | empty | Judge endpoint and key when `judge_backend` is `http` |
+| `judge_model_dir` | empty | laya directory containing `model.onnx` and `tokenizer.json` |
+| `judge_vela_dir` | empty | Vela directory; auto-detection checks `LODE_VELA_DIR`, the executable directory, the working directory, then the cache |
+| `vela_auto_download` | `true` | Download Vela from ModelScope when it is missing |
+| `strategy` | `auto` | `auto` (score when any target has `capability`), `tier` (routes only), or `score` (force cost-quality selection) |
+| `quality_margin` | `0` | Required capability = complexity + this margin |
+| `estimated_prompt_tokens` / `estimated_completion_tokens` | `1200` / `400` | Token estimate used for cost comparison |
+| `judge_auto_download` | `false` | Download the **base** laya model when the fine-tuned one is missing (difficulty levels only; debugging only) |
+| `judge_pool_size` | `4` | Number of judge engines (1–8), each with one intra-op thread |
+| `judge_primitive` | `choice` | `choice` (argmax + confidence) or `score` (expected level) |
+| `judge_confidence_threshold` | `0.55` | Below this confidence the decision is escalated one level |
+| `judge_timeout_ms` | `2000` | Per-decision budget; timeouts fall back to keyword rules |
+| `sticky_routing` | `true` | A session only moves up, never back down |
+| `no_judge` | `false` | Disable judging and pass everything through as `easy` (debugging) |
+| `shadow_mode` | `false` | Judge and record, but keep forwarding to `shadow_target`; `/stats` shows both `routed` and `would_route` |
+| `shadow_target` | empty | Target used in shadow mode; defaults to the easy target |
+| `session_escalation_limit` | `0` | Max escalations per session, `0` = unlimited |
+| `targets.<id>` | — | One upstream: `base_url`, `model`, `api_key`, `timeout_s`, `ctx`, `tools`, `vision`, `capability`, `cost_in`, `cost_out`, `reasoning` |
+| `routes.<level>` | — | Targets for an explicit level; score mode ignores the hardcoded tier mapping |
+| `pricing.<model>` | — | USD per million input / output tokens, used by `/stats` |
 
-### Per-level backends
-
-Fields omitted inside `backends.<level>` inherit `backend_url` / `model_<level>` / `api_key`; for a given level, `backends.<level>.model` wins when non-empty.
+### Per-level targets
 
 ```json
 {
-  "backends": {
-    "easy":   { "url": "http://127.0.0.1:8088", "model": "<small model>",  "api_key": "" },
-    "middle": { "url": "http://127.0.0.1:8088", "model": "<medium model>", "api_key": "" },
-    "hard":   { "url": "https://<cloud host>",   "model": "<large model>", "api_key": "<key>" }
+  "targets": {
+    "local":  { "base_url": "http://127.0.0.1:8088", "model": "<small model>", "ctx": 32768, "tools": true },
+    "cloud":  { "base_url": "https://<cloud endpoint>", "model": "<large model>", "api_key": "<key>", "timeout_s": 300 }
+  },
+  "routes": {
+    "easy":   ["local"],
+    "middle": ["local", "cloud"],
+    "hard":   ["cloud"]
   }
 }
 ```
 
-Above, `easy` / `middle` use the local llama.cpp (no key needed) while `hard` goes to a cloud API (an `https://` URL means HTTPS).
+A target can serve several levels. When a level lists multiple targets they are tried in order: the next one is used only after a connection failure or a 5xx. Timeouts are per target, so a local target can use 120s while a cloud target uses 300s without affecting each other.
+
+### Reasoning effort from the complexity score
+
+Each target can carry a `reasoning` map that writes the `model: "auto"` level into the upstream request body:
+
+```json
+"targets": {
+  "deepseek": {
+    "base_url": "https://api.deepseek.com",
+    "model": "deepseek-reasoner",
+    "reasoning": { "field": "reasoning_effort", "easy": "low", "middle": "medium", "hard": "high" }
+  },
+  "claude": {
+    "base_url": "https://api.anthropic.com/v1",
+    "model": "claude-sonnet-4-5",
+    "reasoning": { "field": "thinking.budget_tokens", "easy": 1024, "middle": 4096, "hard": 16384 }
+  }
+}
+```
+
+`field` defaults to `reasoning_effort` and accepts dotted paths such as `a.b`; the per-level values can be any JSON. Three rules:
+
+- Only `model: "auto"` requests are touched; explicit `easy` / `middle` / `hard` or passthrough model names stay as sent
+- If the client already set that field it is never overwritten; only the gap is filled
+- A level without a value is skipped; a target without `reasoning` leaves the body untouched
+
+With `capability` and costs configured, score mode chooses the cheapest target whose capability is at least `complexity + quality_margin`. Image requests only consider `vision: true` targets, and requests carrying tools only consider `tools: true` targets. If nothing qualifies, the highest-capability target is used.
+
+The legacy format (`backend_url` + `model_easy/middle/hard` + `backends.*`) still works; it is converted to `targets/routes` at startup with a deprecation warning.
 
 ## Running and usage
 
@@ -183,7 +245,7 @@ Patches are kept in priority order `[任务] > [报错] > [约束] > [失败] > 
 ├── docs/{en,zh-CN}/README.md       # full documentation
 ├── include/{cpp-httplib,json,spdlog}
 ├── laya/                           # fine-tuned ONNX model + laya/cpp pure C++ runtime
-└── src/                            # compress config config_tool download judge judge_laya log main router
+└── src/                            # compress config cli commands download judge judge_laya judge_types log main router rules stats upstream
 ```
 
 ## Open source license
