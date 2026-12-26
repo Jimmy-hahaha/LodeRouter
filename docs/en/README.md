@@ -231,7 +231,7 @@ Patches are kept in priority order `[任务] > [报错] > [约束] > [失败] > 
 | Item | Details |
 | --- | --- |
 | Config lookup order | `LODEROUTER_CONFIG` → user config directory → the executable's directory → the current working directory (the in-repo `config/config.json` is a template) |
-| Logging | Writes `router.log` in the current directory and prints to the terminal; `LODE_LOG_CONSOLE=0` writes the file only |
+| Logging | Prints to the terminal only by default and creates no log file; set `LODE_LOG_FILE` to also write a log file, `LODE_LOG_CONSOLE=0` disables terminal output |
 | Startup probe | Every class's backend is probed by url and logged as `闲聊(easy)/数学(middle)/代码(hard) backend is found: <url> -> <model>` |
 | Missing config | A level missing `url` / `model` is only logged; a request actually landing on it returns `502` |
 | Failure handling | A judge that fails to load or an unreachable backend is a warning — only an address colliding with the listen address aborts startup |
